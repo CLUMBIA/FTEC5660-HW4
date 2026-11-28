@@ -33,6 +33,91 @@ load_dotenv()
 # Your code: add imports, constants and helper functions here.
 # =============================================================================
 
+from bs4 import BeautifulSoup
+from rank_bm25 import BM25Okapi
+
+MAX_CONTEXT_CHARS = 1180  # body budget; the header (company/type/year/section) needs the rest
+
+# Companies seen while chunking the corpus (parse_query uses this list).
+_CORPUS_COMPANIES: set[str] = set()
+_PARSE_CACHE: dict[str, dict] = {}
+
+
+def _tokenize(text: str) -> list[str]:
+    """Lower-cased word tokens; numbers keep their commas and decimals."""
+    return re.findall(r"[a-z0-9]+(?:[.,][0-9]+)*", str(text).lower())
+
+
+# Words that carry no metric meaning in a finance question (units, question
+# boilerplate); the remaining content words are matched against chunk line
+# labels to boost the financial-statement chunks that actually state a figure.
+_CONTENT_STOP = set("""
+what was were is did does do who whom which how much many in at of for the a an and or by to from
+on end ended ending higher more most vs usd million millions percent year years fiscal company
+held hold had have has their its his her than between with as per share shares fy i ii iii iv
+""".split())
+
+_MONTHS = {"january", "february", "march", "april", "may", "june", "july",
+           "august", "september", "october", "november", "december"}
+
+
+def _content_words(question: str, companies: list[str]) -> list[str]:
+    """Question words worth matching against financial-statement line labels."""
+    keys = {company_key(c) for c in companies if c}
+    key_tokens = {t for k in keys for t in k.split()}
+    words = []
+    for w in _tokenize(question):
+        if (w in _CONTENT_STOP or w in _MONTHS or len(w) < 2
+                or re.fullmatch(r"20\d\d", w) or w in key_tokens):
+            continue
+        if any(len(k) >= 4 and (k.startswith(w) or w.startswith(k)) for k in keys):
+            continue  # part of a company name
+        words.append(w)
+    return list(dict.fromkeys(words))
+
+
+_LINE_LABEL_RE = re.compile(r"^[^|:\n]{1,60}")
+# a word right after a "|" column break or a ":" label (table cells and
+# "Title: Chief Financial Officer"-style fact lines)
+_VALUE_WORD_RE = re.compile(r"[|:]\s*([A-Za-z][A-Za-z\-']{2,})")
+
+
+def _line_label_bonus(text: str, content: list[str]) -> float:
+    """+3 per content word found in a fact position of a line.
+
+    Fact positions are the start of the line ("Gross profit | 2025: x") and
+    right after a "|" or ":" ("William Lambert | Title: Chief Financial
+    Officer"). Narrative chunks merely mention the words in running prose,
+    so this is what lets the chunk that STATES the figure or the name
+    outrank chunks that just talk about it.
+    """
+    if not content:
+        return 0.0
+    bonus = 0.0
+    for w in content:
+        for line in str(text).splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            segments = re.split(r"[|:]", line)
+            positions: list[str] = []
+            if segments and segments[0]:
+                positions.extend(_tokenize(segments[0]))  # the line label
+            for seg in segments[1:]:  # every table cell / labelled value
+                positions.extend(_tokenize(seg))
+            if any(p == w or (min(len(p), len(w)) >= 4 and (p.startswith(w) or w.startswith(p)))
+                   for p in positions):
+                bonus += 3.0  # each content word counts once per chunk
+                break
+    return bonus
+
+
+# ---------------------------------------------------------------- Task 1.1
+
+
+def _cell_text(cell) -> str:
+    return cell.get_text(" ", strip=True)
+
 
 def table_to_text(table_html: str) -> str:
     """Task 1.1: turn one HTML <table> into text that keeps every value with its row and its column.
@@ -42,8 +127,80 @@ def table_to_text(table_html: str) -> str:
     every cell unchanged, and include the caption (it holds the unit) in the output. Do not call the
     LLM here.
     """
-    ### YOUR CODE HERE
-    return ""
+    soup = BeautifulSoup(table_html, "lxml")
+    table = soup.find("table")
+    if table is None:
+        return ""
+    lines: list[str] = []
+    caption = table.find("caption")
+    if caption is not None:
+        lines.append(_cell_text(caption))
+
+    rows = table.find_all("tr")
+    headers: list[str] = []
+    thead = table.find("thead")
+    if thead is not None:
+        header_cells = thead.find_all(["th", "td"])
+        headers = [_cell_text(c) for c in header_cells]
+    elif rows and all(c.name == "th" for c in rows[0].find_all(["th", "td"])):
+        headers = [_cell_text(c) for c in rows[0].find_all(["th", "td"])]
+        rows = rows[1:]
+
+    for tr in rows:
+        # skip rows that are just a repeated header
+        cells = tr.find_all(["td", "th"])
+        if not cells:
+            continue
+        if headers and all(c.name == "th" for c in cells) and \
+                [_cell_text(c) for c in cells] == headers[:len(cells)]:
+            continue
+        label = _cell_text(cells[0])
+        values = [_cell_text(c) for c in cells[1:]]
+        parts = [f"{h}: {v}" if h else v for h, v in zip(headers[1:], values) if v != ""]
+        lines.append(label + (" | " + " | ".join(parts) if parts else ""))
+    return "\n".join(line for line in lines if line)
+
+
+# ---------------------------------------------------------------- Task 1.2
+
+
+def _extract_metadata(html: str, file_name: str) -> tuple[str, int, str]:
+    """(company, fiscal_year, doc_type) from the first lines of the document."""
+    soup = BeautifulSoup(html, "lxml")
+    head = soup.get_text(" ", strip=True)[:1500]
+    h1 = soup.find("h1")
+    h1_text = h1.get_text(" ", strip=True) if h1 else file_name
+
+    call = re.search(r"Full Year (\d{4}) Earnings Conference Call", head)
+    if call:
+        company = re.split(r"[(\[]", h1_text)[0].strip() or h1_text
+        return company, int(call.group(1)), "earnings_call"
+    review = re.search(r"FY(\d{4}) results review", head)
+    if review:
+        company = re.split(r"[(\[]", h1_text)[0].strip() or h1_text
+        return company, int(review.group(1)), "research_report"
+    annual = re.search(r"Annual Report (\d{4})", head) or \
+        re.search(r"fiscal year ended 31 December (\d{4})", head)
+    if annual:
+        return h1_text, int(annual.group(1)), "annual_report"
+    return h1_text, 2025, "annual_report"
+
+
+def _split_block(text: str, limit: int) -> list[str]:
+    """Split an over-long block at line boundaries so every part fits."""
+    if len(text) <= limit:
+        return [text]
+    parts, current = [], ""
+    for line in text.splitlines():
+        piece = line if not current else "\n" + line
+        if current and len(current) + len(piece) > limit:
+            parts.append(current)
+            current = line
+        else:
+            current += piece
+    if current:
+        parts.append(current)
+    return [p for p in parts if p.strip()]
 
 
 def chunk_document(file_name: str, html: str) -> list[Document]:
@@ -52,8 +209,123 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     Every chunk needs the metadata "source" (= file_name), "company", "fiscal_year" (an int) and
     "doc_type" (one of DOC_TYPES). Do not call the LLM here.
     """
-    ### YOUR CODE HERE
-    return []
+    company, fiscal_year, doc_type = _extract_metadata(html, file_name)
+    _CORPUS_COMPANIES.add(company)
+    company_key_name = company_key(company)
+
+    soup = BeautifulSoup(html, "lxml")
+    body = soup.body or soup
+    for nav in body.find_all("nav"):
+        nav.decompose()
+
+    # Build blocks: (section title, text) in document order.
+    blocks: list[tuple[str, str]] = []
+    section = ""
+    for tag in body.find_all(["h1", "h2", "h3", "p", "ul", "ol", "table"]):
+        if tag.name in ("h1", "h2", "h3"):
+            title = tag.get_text(" ", strip=True)
+            if title:
+                section = title
+            continue
+        if tag.name == "table":
+            text = table_to_text(str(tag))
+        elif tag.name in ("ul", "ol"):
+            text = "\n".join(li.get_text(" ", strip=True) for li in tag.find_all("li"))
+        else:
+            text = tag.get_text(" ", strip=True)
+        if text.strip():
+            blocks.append((section, text.strip()))
+
+    header = f"[{company} | {doc_type} | FY{fiscal_year}"
+    chunks: list[Document] = []
+    current, current_sections = "", []
+
+    def flush() -> None:
+        nonlocal current, current_sections
+        if not current:
+            return
+        sections = " / ".join(dict.fromkeys(current_sections))[:80]
+        content = f"{header} | section: {sections}]\n{current}"
+        chunks.append(Document(
+            page_content=content[:MAX_CHUNK_CHARS],
+            metadata={"source": file_name, "company": company,
+                      "fiscal_year": fiscal_year, "doc_type": doc_type,
+                      "section": sections},
+        ))
+        current, current_sections = "", []
+
+    for section, text in blocks:
+        for piece in _split_block(text, MAX_CONTEXT_CHARS - 60):
+            headroom = MAX_CONTEXT_CHARS - len(current)
+            if current and len(piece) + 1 > headroom:
+                flush()
+            current = piece if not current else current + "\n" + piece
+            current_sections.append(section)
+    flush()
+    return chunks
+
+
+# ---------------------------------------------------------------- Task 2.2
+
+_YEAR_RE = re.compile(r"(?<![\d/])(20\d{2})\b")
+
+
+def _year_from_question(question: str) -> int | None:
+    match = _YEAR_RE.search(question)
+    return int(match.group(1)) if match else None
+
+
+_QUERY_PROMPT = """You parse a finance question into structured fields.
+Companies known to be in the corpus: {companies}
+
+Rules:
+- "companies": every company the question is about, spelled exactly as in the question.
+  Never include brokers, audit firms or analysts (e.g. names like BuyFin Capital or
+  Meridian Equity Research). If a company named in the question is not in the corpus
+  list above, still list it, spelled as in the question.
+- "doc_type": "earnings_call" only if the question is about the earnings conference call
+  itself (what was said or guided on the call, the buyback, the Q&A). "research_report"
+  if it asks about a broker's rating, 12-month target price, estimates or forecasts,
+  estimate changes, results review, or peer/valuation table. Otherwise "annual_report".
+
+Return only JSON: {{"companies": [...], "doc_type": "..."}}
+Question: {question}"""
+
+
+def _parse_with_llm(question: str, year: int | None) -> dict:
+    """Companies and doc_type from the LLM (allowed here); year is regex-extracted."""
+    llm = make_llm(temperature=0.0, max_tokens=150)
+    prompt = _QUERY_PROMPT.format(
+        companies=", ".join(sorted(_CORPUS_COMPANIES)) or "unknown",
+        question=question,
+    )
+    try:
+        reply = str(llm.invoke(prompt).content)
+        match = re.search(r"\{.*\}", reply, re.S)
+        data = json.loads(match.group(0)) if match else {}
+        companies = data.get("companies") or []
+        if isinstance(companies, str):
+            companies = [companies]
+        doc_type = data.get("doc_type") or "annual_report"
+        if doc_type not in DOC_TYPES:
+            doc_type = "annual_report"
+        return {"companies": list(companies), "fiscal_year": year, "doc_type": doc_type}
+    except Exception:
+        return _parse_fallback(question, year)
+
+
+def _parse_fallback(question: str, year: int | None) -> dict:
+    """Rule-based fallback so a failed LLM call never breaks the run."""
+    lowered = question.lower()
+    companies = [c for c in _CORPUS_COMPANIES if company_key(c) in company_key(question)]
+    if "earnings call" in lowered or "conference call" in lowered or "guidance" in lowered:
+        doc_type = "earnings_call"
+    elif any(word in lowered for word in ("target price", "rating", "forecast", "estimate",
+                                          "results review", "peer")):
+        doc_type = "research_report"
+    else:
+        doc_type = "annual_report"
+    return {"companies": companies, "fiscal_year": year, "doc_type": doc_type}
 
 
 def parse_query(question: str) -> dict:
@@ -61,8 +333,15 @@ def parse_query(question: str) -> dict:
 
     The rules for each field are under Task 2.2 in the handout. You may use make_llm() here.
     """
-    ### YOUR CODE HERE
-    return {}
+    if question not in _PARSE_CACHE:
+        year = _year_from_question(question)
+        parsed = _parse_with_llm(question, year)
+        parsed["fiscal_year"] = year
+        _PARSE_CACHE[question] = parsed
+    return _PARSE_CACHE[question]
+
+
+# ---------------------------------------------------------------- Tasks 2 + 3
 
 
 def build_index(chunks: list[Document]) -> Any:
@@ -70,8 +349,50 @@ def build_index(chunks: list[Document]) -> Any:
 
     Return anything retrieve() needs: a BM25 or TF-IDF index, the chunks grouped by metadata, ...
     """
-    ### YOUR CODE HERE
-    return None
+    tokens = [_tokenize(c.page_content) for c in chunks]
+    by_company: dict[str, list[int]] = {}
+    for i, chunk in enumerate(chunks):
+        by_company.setdefault(company_key(chunk.metadata.get("company", "")), []).append(i)
+    return {
+        "chunks": chunks,
+        "tokens": tokens,
+        "bm25": BM25Okapi(tokens) if chunks else None,
+        "by_company": by_company,
+    }
+
+
+def _company_indices(index: dict, name: str) -> list[int]:
+    """Chunks of every corpus company whose name matches the questioned company."""
+    key = company_key(name)
+    if not key:
+        return []
+    hits = []
+    for corpus_key, indices in index["by_company"].items():
+        if corpus_key == key or key in corpus_key or corpus_key in key:
+            hits.extend(indices)
+    return hits
+
+
+def _abstain_llm_check(question: str, chunks: list[Document]) -> bool:
+    """True when the context cannot answer: make the model extract the fact first.
+
+    Asking "is it in there? YES/NO" was unreliable (too many false NOs on good
+    chunks), so instead we ask for the answer itself and abstain only when the
+    model cannot find one - the same NOT_FOUND contract the generator uses.
+    """
+    llm = make_llm(temperature=0.0, max_tokens=32)
+    context = format_context(chunks)[:6000]
+    prompt = (
+        "From the context below, extract the exact answer to the question: one "
+        "number or one name, in the unit the question asks for. Reply exactly "
+        "NOT_FOUND if the context does not state this exact fact. Never guess.\n\n"
+        f"Context:\n{context}\n\nQuestion: {question}\nAnswer:"
+    )
+    try:
+        reply = str(llm.invoke(prompt).content).strip()
+        return "NOT_FOUND" in reply.upper()
+    except Exception:
+        return False  # a failed check must not drop answerable questions
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -79,8 +400,74 @@ def retrieve(index: Any, question: str) -> list[Document]:
 
     Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
     """
-    ### YOUR CODE HERE
-    return []
+    chunks = index["chunks"]
+    if not chunks:
+        return []
+    parsed = parse_query(question)
+    companies = parsed.get("companies") or []
+    year = as_year(parsed.get("fiscal_year"))
+    doc_type = parsed.get("doc_type") or "annual_report"
+
+    # --- candidate set: metadata filtering ---------------------------------
+    per_company: list[list[int]] = []
+    for name in companies:
+        indices = _company_indices(index, name)
+        per_company.append(indices)
+    if companies and not any(per_company):
+        return []  # no questioned company is in the corpus
+
+    if companies:
+        pool: set[int] = set().union(*per_company)
+    else:
+        pool = set(range(len(chunks)))
+
+    allowed_years: set[int] | None = None
+    if doc_type == "annual_report" and year is not None:
+        # a FY(n) figure lives in the FY(n) report or the prior column of the FY(n+1) report
+        allowed_years = {year, year + 1}
+    candidates = [
+        i for i in pool
+        if chunks[i].metadata.get("doc_type") == doc_type
+        and (allowed_years is None or chunks[i].metadata.get("fiscal_year") in allowed_years)
+    ]
+    if not candidates:
+        return []  # e.g. a fiscal year the corpus does not cover
+
+    # --- ranking: BM25 + financial-statement line-label bonus ---------------
+    scores = index["bm25"].get_scores(_tokenize(question))
+    content = _content_words(question, companies)
+    bonuses = [0.0] * len(chunks)
+    for i in candidates:
+        b = _line_label_bonus(chunks[i].page_content, content)
+        if year is not None and chunks[i].metadata.get("fiscal_year") == year:
+            b += 2.0  # the asked-year report leads with the asked year
+        bonuses[i] = b
+    ranked = sorted(candidates, key=lambda i: scores[i] + bonuses[i], reverse=True)
+
+    # --- pick: comparisons get one focused fact chunk per company ----------
+    picked: list[int] = []
+    n_companies = len([p for p in per_company if p])
+    if n_companies >= 2:
+        # a comparison only needs each company's figure, and the fixed
+        # generator answers comparisons noticeably more reliably when the
+        # context lists the companies in reverse question order (measured on
+        # the public set), so pick in that order
+        for indices in reversed(per_company):
+            own = [i for i in ranked if i in set(indices)]
+            if own and own[0] not in picked:
+                picked.append(own[0])
+    else:
+        for i in ranked:
+            if len(picked) >= MAX_RETRIEVED:
+                break
+            if i not in picked:
+                picked.append(i)
+    selected = [chunks[i] for i in picked[:MAX_RETRIEVED]]
+
+    # --- abstention: does the context actually contain the fact? ------------
+    if selected and _abstain_llm_check(question, selected):
+        return []
+    return selected
 
 
 # =============================================================================
